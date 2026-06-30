@@ -923,6 +923,11 @@ public class WhisperCppASRService : IASRService
     private readonly WhisperFactory _factory;
     private readonly WhisperProcessor _processor;
 
+    // VAD (Voice Activity Detection) — optional speech gate run before Whisper. Null when
+    // disabled or the model file is missing (graceful: ASR continues without gating).
+    private WhisperVadFactory? _vadFactory;
+    private WhisperVadProcessor? _vadProcessor;
+
     private readonly bool _isLanguageDetect;
     private string? _detectedLanguage;
 
@@ -953,6 +958,8 @@ public class WhisperCppASRService : IASRService
         WhisperProcessorBuilder whisperBuilder = _factory.CreateBuilder();
         _processor = _config.Subtitles.WhisperCppConfig.ConfigureBuilder(_config.Subtitles.WhisperConfig, whisperBuilder).Build();
 
+        InitVad(_config.Subtitles.WhisperCppConfig);
+
         if (_config.Subtitles.WhisperCppConfig.IsEnglishModel)
         {
             _isLanguageDetect = false;
@@ -964,8 +971,42 @@ public class WhisperCppASRService : IASRService
         }
     }
 
+    private void InitVad(WhisperCppConfig cfg)
+    {
+        if (!cfg.VadEnabled)
+            return;
+
+        string vadModelPath = cfg.ResolvedVadModelPath;
+        if (!File.Exists(vadModelPath))
+        {
+            Log.Warn($"VAD enabled but model not found at '{vadModelPath}'; continuing without VAD (music/silence will not be gated)");
+            return;
+        }
+
+        try
+        {
+            _vadFactory = WhisperVadFactory.FromPath(vadModelPath);
+            WhisperVadProcessorBuilder vadBuilder = _vadFactory.CreateBuilder();
+            if (cfg.VadThreshold is > 0)
+                vadBuilder.WithThreshold(cfg.VadThreshold.Value);
+            _vadProcessor = vadBuilder.Build();
+
+            if (CanDebug) Log.Debug($"VAD enabled (model: '{vadModelPath}')");
+        }
+        catch (Exception e)
+        {
+            _vadProcessor = null;
+            _vadFactory?.Dispose();
+            _vadFactory = null;
+            Log.Warn($"VAD init failed, continuing without VAD: {e.Message}");
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
+        if (_vadProcessor is not null)
+            await _vadProcessor.DisposeAsync();
+        _vadFactory?.Dispose();
         await _processor.DisposeAsync();
         _factory.Dispose();
         _logger.Dispose();
@@ -973,6 +1014,29 @@ public class WhisperCppASRService : IASRService
 
     public async IAsyncEnumerable<(string text, TimeSpan start, TimeSpan end, string language)> Do(MemoryStream waveStream, [EnumeratorCancellation] CancellationToken token)
     {
+        // VAD gate: detect speech first. If this chunk is pure music/silence, skip it entirely
+        // so Whisper never hallucinates over it and the language auto-detect lock is not set on
+        // a non-speech chunk. Runs only when VAD is enabled and the model loaded.
+        if (_vadProcessor is not null)
+        {
+            long startPos = waveStream.Position;
+            IReadOnlyList<VadSegmentData> speech;
+            try
+            {
+                speech = await _vadProcessor.DetectSpeechAsync(waveStream, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                waveStream.Position = startPos;
+            }
+
+            if (speech.Count == 0)
+            {
+                if (CanDebug) Log.Debug("VAD: no speech detected in chunk, skipping ASR");
+                yield break;
+            }
+        }
+
         // If language detection is on, set detected language manually
         // TODO: L: Currently this is set because language information is managed for the entire subtitle,
         // but if language information is maintained for each subtitle, it should not be set.

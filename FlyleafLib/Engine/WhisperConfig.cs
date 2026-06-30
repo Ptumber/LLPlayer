@@ -123,6 +123,20 @@ public class WhisperCppConfig : NotifyPropertyChanged
     public int? AudioContextSize { get; set => Set(ref field, value); }
     public string Prompt { get; set => Set(ref field, value); } = string.Empty;
 
+    // VAD (Voice Activity Detection): run a lightweight speech detector before Whisper and
+    // skip chunks that contain no speech (music/silence/intro). Prevents Whisper hallucinations
+    // over non-speech and stops the wrong-language auto-detect lock on empty first chunks.
+    public bool VadEnabled { get; set => Set(ref field, value); } = true;
+    public float? VadThreshold { get; set => Set(ref field, value); }
+    public string? VadModelPath { get; set => Set(ref field, value); }
+
+    // Default to the Silero VAD model bundled next to the Whisper models (offline; no runtime download).
+    [JsonIgnore]
+    public string ResolvedVadModelPath =>
+        !string.IsNullOrWhiteSpace(VadModelPath)
+            ? VadModelPath!
+            : Path.Combine(WhisperConfig.ModelsDirectory, "ggml-silero-v6.2.0.bin");
+
     public WhisperFactoryOptions GetFactoryOptions()
     {
         WhisperFactoryOptions opts = WhisperFactoryOptions.Default;
